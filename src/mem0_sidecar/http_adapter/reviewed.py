@@ -5,6 +5,9 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 from .dependencies import require_client_principal
 
+class SubmitNotSent(HTTPException):
+    """The connection failed before the HTTP request could be sent."""
+
 class Reference(BaseModel):
     model_config=ConfigDict(extra="forbid")
     ref:str=Field(pattern="^[a-f0-9]{64}$")
@@ -23,11 +26,17 @@ def reviewed_router(settings):
             try:
                 reply=await client.post(f"{origin.scheme}://{origin.netloc}/reviewed/{op}",
                     json=body.model_dump() if body is not None else {},headers={"X-API-Key":key})
+            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+                if op == "submit":
+                    raise SubmitNotSent(503,"Submit not delivered") from None
+                raise HTTPException(503,"Reviewed service unavailable") from None
             except httpx.HTTPError:
                 raise HTTPException(503,"Outcome unknown") from None
         if reply.status_code!=200:
             raise HTTPException(reply.status_code if reply.status_code in (401,403,404,409) else 503,"Reviewed operation unavailable")
         return reply.json()
+    from sqlalchemy import update
+    from mem0_sidecar.store.models import MutationIntent
     from sqlalchemy.exc import IntegrityError
     from mem0_sidecar.store.repositories import MutationIntentRepository,EventRepository
     op="reviewed.submit"
@@ -52,8 +61,24 @@ def reviewed_router(settings):
                     session.rollback()
                     intent=repo.find_by_operation_key(**scope)
                     if intent is None:raise HTTPException(503,"Intent unavailable")
+            if intent is not None:
+                intent_id = intent.id
+                if write and not fresh and observed["state"]=="unknown":
+                    claim = session.execute(update(MutationIntent).where(
+                        MutationIntent.id==intent_id, MutationIntent.status=="NOT_SENT"
+                    ).values(status="UNKNOWN"))
+                    fresh = claim.rowcount == 1
+                    session.commit()
         if fresh:
-            await forward("submit",body,request)
+            try:
+                await forward("submit",body,request)
+            except SubmitNotSent:
+                with request.app.state.session_factory() as session:
+                    session.execute(update(MutationIntent).where(
+                        MutationIntent.id==intent_id, MutationIntent.status=="UNKNOWN"
+                    ).values(status="NOT_SENT"))
+                    session.commit()
+                raise
             observed=await forward("receipt",body,request)
         if observed["state"]=="committed":
             with request.app.state.session_factory() as session:
