@@ -41,6 +41,8 @@ def reviewed_router(settings):
             intent=repo.find_by_operation_key(**scope)
             if intent is None and write and observed["state"]=="unknown":
                 try:
+                    from .project_scope import ensure_project
+                    ensure_project(session, settings, project, default_app_id=app)
                     event=EventRepository(session).create_event(project_id=project,app_id=app,operation=op)
                     intent=repo.create(**scope,event_id=event.id,payload={})
                     intent.status="UNKNOWN"
