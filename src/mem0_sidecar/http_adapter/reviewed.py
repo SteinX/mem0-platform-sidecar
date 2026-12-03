@@ -82,13 +82,16 @@ def reviewed_router(settings):
             observed=await forward("receipt",body,request)
         if observed["state"]=="committed":
             with request.app.state.session_factory() as session:
-                intent=MutationIntentRepository(session).find_by_operation_key(**scope)
-                if intent and intent.status!="COMPLETED":
-                    repo=MutationIntentRepository(session)
-                    repo.add_targets(intent.id,[observed["record"]["id"]])
-                    intent.status="COMPLETED"
-                    EventRepository(session).mark_succeeded(intent.event_id,response={"state":"committed"})
-                    session.commit()
+                completed = session.execute(
+                    update(MutationIntent).filter_by(**scope)
+                    .where(MutationIntent.status != "COMPLETED")
+                    .values(status="COMPLETED")
+                    .returning(MutationIntent.id, MutationIntent.event_id)
+                ).one_or_none()
+                if completed is not None:
+                    MutationIntentRepository(session).add_targets(completed.id,[observed["record"]["id"]])
+                    EventRepository(session).mark_succeeded(completed.event_id,response={"state":"committed"})
+                session.commit()
         return {k:v for k,v in observed.items() if k in ("state","record")}
     @router.post("/reviewed/submit")
     async def submit(body:Reference,request:Request):return await dispatch(body,request,True)

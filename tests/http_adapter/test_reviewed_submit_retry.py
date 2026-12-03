@@ -38,3 +38,24 @@ def test_distinguish_unstarted_submission_from_unknown(tmp_path, monkeypatch, fa
     assert second.status_code == 200
     assert second.json()["state"] == ("committed" if retry_count == 2 else "unknown")
     assert len(submissions) == retry_count
+
+    if failure is httpx.ReadTimeout:
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        from sqlalchemy import func, select
+        from mem0_sidecar.store.models import MutationIntentTarget
+
+        committed = True
+        start = Barrier(4)
+        def reconcile(_):
+            start.wait(timeout=5)
+            response = client.post("/reviewed/receipt", headers={"X-API-Key": "rvw1_fixture"},
+                                   json={"ref": "a"*64})
+            assert response.status_code == 200
+            return response.json()["state"]
+
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            assert list(workers.map(reconcile, range(4))) == ["committed"]*4
+        with client.app.state.session_factory() as session:
+            assert session.scalar(select(func.count()).select_from(MutationIntentTarget)) == 1
+        assert len(submissions) == 1
