@@ -6,6 +6,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class SidecarSettings(BaseSettings):
+    reviewed_fixture_enabled: bool = False
+    reviewed_dedicated_ingress: bool = False
     database_url: str = Field(default="sqlite:///./mem0_sidecar.sqlite3")
     mem0_base_url: str = Field(default="http://127.0.0.1:8000")
     mem0_api_key: str | None = Field(default=None)
