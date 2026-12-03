@@ -195,7 +195,8 @@ def create_app(
         async with AsyncExitStack() as stack:
             if isinstance(mem0_client, Mem0RestClient):
                 await stack.enter_async_context(mem0_client.connection_pool())
-            await stack.enter_async_context(worker_lifespan(app))
+            if not settings.reviewed_dedicated_ingress:
+                await stack.enter_async_context(worker_lifespan(app))
             yield
 
     app = FastAPI(title="Mem0 Platform Sidecar", lifespan=lifespan)
@@ -212,6 +213,21 @@ def create_app(
         RequestLoggingMiddleware,
         request_id_header=settings.request_id_header,
     )
+    if settings.reviewed_fixture_enabled != settings.reviewed_dedicated_ingress:
+        raise ValueError("Reviewed visibility requires dedicated ingress")
+    if settings.reviewed_dedicated_ingress:
+        if settings.direct_write_sync_enabled or settings.consolidation_enabled:
+            raise ValueError("Shared index workers are incompatible with reviewed ingress")
+        @app.middleware("http")
+        async def restrict_reviewed_ingress(request, call_next):
+            if request.method != "POST" or request.scope["path"] not in {
+                "/search", "/reviewed/submit", "/reviewed/receipt", "/reviewed/discover"
+            }:
+                return JSONResponse(status_code=404, content={"detail":"Not found"})
+            return await call_next(request)
+    if settings.reviewed_fixture_enabled:
+        from .reviewed import reviewed_router
+        app.include_router(reviewed_router(settings))
     app.include_router(memory_router)
     app.include_router(oss_memory_router)
     protected = [Depends(require_operator_principal)]

@@ -337,6 +337,9 @@ async def oss_search_memories(
         scope = resolve_compatible_scope(request, session, payload)
         service_payload = _search_service_payload(payload, app_id=scope.app_id)
         session.rollback()
+        if request.app.state.settings.reviewed_dedicated_ingress:
+            from .reviewed import search_private_collection
+            return await search_private_collection(request, scope, payload)
         result = await MemoryService(session=session, mem0=mem0).search_memories(
             project_id=scope.project_id,
             payload=service_payload,
