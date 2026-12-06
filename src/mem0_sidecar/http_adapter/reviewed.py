@@ -8,6 +8,10 @@ from .dependencies import require_client_principal
 class SubmitNotSent(HTTPException):
     """The connection failed before the HTTP request could be sent."""
 
+class GrowthBudgetExceeded(HTTPException):
+    def __init__(self):
+        super().__init__(409, {"code": "growth_budget_exceeded", "retryable": False})
+
 class Reference(BaseModel):
     model_config=ConfigDict(extra="forbid")
     ref:str=Field(pattern="^[a-f0-9]{64}$")
@@ -32,6 +36,13 @@ def reviewed_router(settings):
                 raise HTTPException(503,"Reviewed service unavailable") from None
             except httpx.HTTPError:
                 raise HTTPException(503,"Outcome unknown") from None
+        if op == "submit" and reply.status_code == 409:
+            try:
+                detail = reply.json()["detail"]
+            except (ValueError, TypeError, KeyError):
+                detail = None
+            if detail == GrowthBudgetExceeded().detail and detail["retryable"] is False:
+                raise GrowthBudgetExceeded()
         if reply.status_code!=200:
             raise HTTPException(reply.status_code if reply.status_code in (401,403,404,409) else 503,"Reviewed operation unavailable")
         return reply.json()
@@ -64,6 +75,8 @@ def reviewed_router(settings):
             if intent is not None:
                 intent_id = intent.id
                 if write and not fresh and observed["state"]=="unknown":
+                    if intent.status == "BUDGET_REJECTED":
+                        raise GrowthBudgetExceeded()
                     claim = session.execute(update(MutationIntent).where(
                         MutationIntent.id==intent_id, MutationIntent.status=="NOT_SENT"
                     ).values(status="UNKNOWN"))
@@ -72,6 +85,15 @@ def reviewed_router(settings):
         if fresh:
             try:
                 await forward("submit",body,request)
+            except GrowthBudgetExceeded:
+                with request.app.state.session_factory() as session:
+                    event = session.scalar(update(MutationIntent).where(
+                        MutationIntent.id == intent_id, MutationIntent.status == "UNKNOWN"
+                    ).values(status="BUDGET_REJECTED").returning(MutationIntent.event_id))
+                    if event is not None:
+                        EventRepository(session).mark_failed(event, error=GrowthBudgetExceeded().detail)
+                    session.commit()
+                raise
             except SubmitNotSent:
                 with request.app.state.session_factory() as session:
                     session.execute(update(MutationIntent).where(
